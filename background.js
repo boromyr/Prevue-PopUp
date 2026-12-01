@@ -241,22 +241,48 @@ async function ensureCspRulesetEnabled() {
     }
 }
 
-function setupPreviewHeaders(tabId) {
+// Siti con service worker (PWA, es. cloud.orcaslicer.com): la navigazione
+// dell'iframe la serve il SW col suo fetch(), che per DNR non e' sub_frame ne'
+// legato alla scheda (tabId -1). Senza questa regola X-Frame-Options resta e
+// l'anteprima "rifiuta la connessione". Limitata al dominio dell'anteprima e
+// alla sua durata.
+// Fascia separata da previewCookieRuleId (2000000000..2099999999): con lo
+// stesso ID syncPreviewCookies cancellava/sovrascriveva questa regola.
+// Massimo ID DNR = 2^31-1.
+const PREVIEW_SW_RULE_BASE = 2100000000;
+const previewSwRuleId = (tabId) => PREVIEW_SW_RULE_BASE + (tabId % 40000000);
+
+function setupPreviewHeaders(tabId, url) {
     const id = previewTabRuleId(tabId);
+    const swId = previewSwRuleId(tabId);
+    let host = null;
+    try { host = new URL(url).hostname; } catch { }
+    const addRules = [{
+        id,
+        priority: 1,
+        action: REMOVE_FRAMING_HEADERS,
+        condition: { tabIds: [tabId], resourceTypes: ["sub_frame"] },
+    }];
+    if (host) addRules.push({
+        id: swId,
+        priority: 1,
+        action: REMOVE_FRAMING_HEADERS,
+        condition: {
+            // Verificato su Edge: initiatorDomains/resourceTypes non combaciano
+            // con il fetch del SW; serve il dominio della richiesta.
+            tabIds: [chrome.tabs.TAB_ID_NONE],
+            requestDomains: [host],
+        },
+    });
     return queueRuleUpdate(() => chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [id],
-        addRules: [{
-            id,
-            priority: 1,
-            action: REMOVE_FRAMING_HEADERS,
-            condition: { tabIds: [tabId], resourceTypes: ["sub_frame"] },
-        }],
+        removeRuleIds: [id, swId],
+        addRules,
     }));
 }
 
 function removePreviewHeaders(tabId) {
     return queueRuleUpdate(() => chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [previewTabRuleId(tabId)],
+        removeRuleIds: [previewTabRuleId(tabId), previewSwRuleId(tabId)],
     }));
 }
 
@@ -482,6 +508,22 @@ const MESSAGE_RATE_LIMIT = 200; // Aumentato a 200ms
 
 chrome.runtime.onMessage.addListener((req, sender, respond) => {
     const tabId = sender.tab?.id;
+    // Pagina di challenge anti-bot nell'anteprima: se è appena passato un
+    // redirect di verifica (POST → 3xx con Set-Cookie), il browser l'ha
+    // seguito prima che i cookie fossero reimpostati come SameSite=None e
+    // il sito ha riproposto il challenge. Attendo i cookie e rimando il
+    // frame alla destinazione (una volta sola per destinazione).
+    if (req.action === "prevueChallengePage") {
+        const key = `${tabId}:${sender.frameId}`;
+        const v = challengeVerifications.get(key);
+        if (!v || Date.now() - v.time > 30000 || v.used) {
+            respond({});
+            return false;
+        }
+        v.used = true;
+        v.done.then(() => respond({ reload: v.target }));
+        return true;
+    }
     const messageKey = `${req.action}_${tabId}`;
     const now = Date.now();
     const lastTime = messageRateLimiter.get(messageKey);
@@ -560,7 +602,15 @@ chrome.runtime.onMessage.addListener((req, sender, respond) => {
         }, 10000);
         return true;
     } else if (req.action === "setupPreviewHeaders") {
-        if (tabId) setupPreviewHeaders(tabId);
+        if (!tabId) { respond({}); return false; }
+        // I cookie del sito vanno nella regola PRIMA che l'iframe parta:
+        // altrimenti la prima richiesta esce senza (es. pwsess di BunkerWeb)
+        // e il sito mostra di nuovo la pagina di verifica.
+        Promise.allSettled([
+            setupPreviewHeaders(tabId, req.url),
+            chrome.cookies && req.url ? syncPreviewCookies(tabId, req.url) : null,
+        ]).then(() => respond({}));
+        return true;
     } else if (req.action === "teardownNavigationBlock") {
         // Cleanup esplicito alla chiusura preview: rimuove tutte le regole di
         // sessione del tab corrente (redirect anti frame-busting e rimozione
@@ -569,7 +619,7 @@ chrome.runtime.onMessage.addListener((req, sender, respond) => {
             queueRuleUpdate(async () => {
                 const rules = await chrome.declarativeNetRequest.getSessionRules();
                 const idsToRemove = rules
-                    .filter((r) => r.condition?.tabIds?.includes(tabId))
+                    .filter((r) => r.condition?.tabIds?.includes(tabId) || r.id === previewSwRuleId(tabId))
                     .map((r) => r.id);
                 if (idsToRemove.length) {
                     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: idsToRemove });
@@ -595,6 +645,26 @@ chrome.runtime.onMessage.addListener((req, sender, respond) => {
             chrome.tabs.sendMessage(tabId, req).catch((err) => {
                 console.log("Failed to send iframe URL message:", err.message);
             });
+        }
+    } else if (
+        req.action === "prevueOpenFromFrame" &&
+        typeof req.url === "string" &&
+        /^https?:/i.test(req.url)
+    ) {
+        // Trigger partito dal sito dentro l'anteprima: lo gestisce solo la
+        // pagina ospite (frame 0), che ricarica l'anteprima col nuovo link.
+        if (tabId && sender.frameId !== 0 && !isCompletelyBlocked(req.url)) {
+            chrome.tabs
+                .sendMessage(tabId, { action: "prevueOpenFromFrame", url: req.url, type: req.type }, { frameId: 0 })
+                .catch((err) => {
+                    console.log("Failed to forward preview trigger:", err.message);
+                });
+        }
+    } else if (req.action === "prevueAltUpForward") {
+        // Alt+↑ con il mouse sull'anteprima ma focus nella pagina ospite:
+        // a tutti i frame della scheda; risponde quello col mouse sopra.
+        if (tabId && sender.frameId === 0) {
+            chrome.tabs.sendMessage(tabId, { action: "prevueAltUpForward" }).catch(() => { });
         }
     } else if (req.action === "pressedEscape") {
         if (tabId) {
@@ -707,6 +777,83 @@ function unsandboxPreview(tabId, reason, url, pdf) {
     chrome.tabs.sendMessage(tabId, { action: "prevueUnsandbox", pdf }).catch(() => { });
 }
 
+// "tabId:frameId" → { target, time, used, done } — vedi prevueChallengePage
+const challengeVerifications = new Map();
+
+// Cookie del sito in anteprima, iniettati con DNR. Rendere i cookie
+// SameSite=None non basta: con i cookie di terze parti bloccati (o la
+// prevenzione del monitoraggio) Edge non li manda comunque all'iframe, e un
+// challenge anti-bot (BunkerWeb /pw-verify) restava in loop. Il jar vero
+// (chrome.cookies, non soggetto a quei blocchi) viene copiato in un header
+// Cookie per le richieste di quella scheda verso quel sito. Una regola per
+// scheda (il sito dell'anteprima corrente); la toglie teardownNavigationBlock
+// (regole con tabIds) o la navigazione/chiusura della scheda.
+const previewCookieRuleId = (tabId) => 2000000000 + (tabId % 100000000);
+const PREVIEW_COOKIE_TYPES = ["sub_frame", "xmlhttprequest", "script", "image", "media", "font", "stylesheet", "other"];
+
+async function syncPreviewCookies(tabId, url) {
+    let u;
+    try { u = new URL(url); } catch { return; }
+    if (!/^https?:$/.test(u.protocol)) return;
+    const cookies = await chrome.cookies.getAll({ url: u.origin + "/" }).catch(() => []);
+    const id = previewCookieRuleId(tabId);
+    const header = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+    return queueRuleUpdate(() => chrome.declarativeNetRequest.updateSessionRules({
+        removeRuleIds: [id],
+        addRules: header ? [{
+            id,
+            priority: 2,
+            action: {
+                type: "modifyHeaders",
+                requestHeaders: [{ header: "cookie", operation: "set", value: header }],
+            },
+            condition: { tabIds: [tabId], requestDomains: [u.hostname], resourceTypes: PREVIEW_COOKIE_TYPES },
+        }] : [],
+    }));
+}
+
+function removePreviewCookies(tabId) {
+    return queueRuleUpdate(() => chrome.declarativeNetRequest.updateSessionRules({
+        removeRuleIds: [previewCookieRuleId(tabId)],
+    }));
+}
+
+function relaxPreviewCookie(url, header) {
+    const [pair, ...attrs] = header.split(";").map((s) => s.trim());
+    const eq = pair.indexOf("=");
+    if (eq <= 0) return Promise.resolve();
+    const cookie = {
+        url,
+        name: pair.slice(0, eq).trim(),
+        value: pair.slice(eq + 1).trim(),
+        // SameSite originale: i cookie arrivano al sito tramite la regola
+        // DNR (syncPreviewCookies), non serve indebolirli. Si scrivono nel
+        // jar perché Edge scarta i Set-Cookie Lax di un iframe cross-site.
+        secure: url.startsWith("https://"),
+    };
+    for (const a of attrs) {
+        const i = a.indexOf("=");
+        const key = (i < 0 ? a : a.slice(0, i)).trim().toLowerCase();
+        const val = i < 0 ? "" : a.slice(i + 1).trim();
+        if (key === "samesite") {
+            const v = val.toLowerCase();
+            cookie.sameSite = v === "none" ? "no_restriction" : v === "strict" ? "strict" : "lax";
+        } else if (key === "domain" && val) cookie.domain = val;
+        else if (key === "path" && val) cookie.path = val;
+        else if (key === "httponly") cookie.httpOnly = true;
+        else if (key === "max-age" && /^-?\d+$/.test(val)) cookie.expirationDate = Date.now() / 1000 + +val;
+        else if (key === "partitioned") return Promise.resolve();
+        else if (key === "expires" && cookie.expirationDate === undefined) {
+            const t = Date.parse(val);
+            if (!isNaN(t)) cookie.expirationDate = t / 1000;
+        }
+    }
+    // I prefissi __Host- vietano Domain
+    if (cookie.name.startsWith("__Host-")) { delete cookie.domain; cookie.path = "/"; }
+    return chrome.cookies.set(cookie).catch((err) =>
+        console.log("[Prevue] Cookie anteprima non reimpostato:", cookie.name, err.message));
+}
+
 if (chrome.webRequest) {
     const subFrames = { urls: ["http://*/*", "https://*/*"], types: ["sub_frame"] };
 
@@ -740,10 +887,57 @@ if (chrome.webRequest) {
     chrome.webRequest.onBeforeRequest.addListener((details) => {
         if (details.tabId < 0 || details.frameId !== 0) return;
         removePreviewHeaders(details.tabId);
+        removePreviewCookies(details.tabId);
         prevueFramesLoaded.then(() => {
             if (prevueContainerFrames.delete(details.tabId)) savePrevueFrames();
         });
     }, { urls: ["http://*/*", "https://*/*"], types: ["main_frame"] });
+
+    // Cookie SameSite=Lax/Strict (o senza SameSite) impostati da un documento
+    // nell'anteprima: il frame è cross-site rispetto alla scheda, quindi Edge
+    // li scarta e comunque non li rimanderebbe. I challenge anti-bot (es.
+    // BunkerWeb /pw-verify, cookie di sessione Lax) andavano in loop.
+    // Li reimpostiamo come SameSite=None; Secure (solo https).
+    if (chrome.cookies) {
+        // Navigazione dell'anteprima verso un sito: copia subito i cookie che
+        // il jar ha già (es. verifica superata prima nella scheda), così le
+        // richieste successive del frame li hanno.
+        chrome.webRequest.onBeforeRequest.addListener((details) => {
+            if (details.tabId < 0) return;
+            prevueFramesLoaded.then(() => {
+                if (isInsidePrevue(details)) syncPreviewCookies(details.tabId, details.url);
+            });
+        }, subFrames);
+
+        chrome.webRequest.onHeadersReceived.addListener((details) => {
+            if (!details.url.startsWith("https://")) return;
+            const cookies = (details.responseHeaders || [])
+                .filter((h) => h.name.toLowerCase() === "set-cookie" && h.value);
+            if (!cookies.length) return;
+            prevueFramesLoaded.then(() => {
+                if (!isInsidePrevue(details)) return;
+                const relaxed = [];
+                for (const h of cookies) {
+                    for (const line of h.value.split("\n")) relaxed.push(relaxPreviewCookie(details.url, line));
+                }
+                const sets = [Promise.allSettled(relaxed).then(() => syncPreviewCookies(details.tabId, details.url))];
+                const location = details.responseHeaders
+                    .find((h) => h.name.toLowerCase() === "location")?.value;
+                if (details.method === "POST" && details.statusCode >= 300 && details.statusCode < 400 && location) {
+                    let target;
+                    try { target = new URL(location, details.url).href; } catch { return; }
+                    const key = `${details.tabId}:${details.frameId}`;
+                    const prev = challengeVerifications.get(key);
+                    // Stessa destinazione già ritentata: niente loop
+                    if (prev?.target === target && prev.used && Date.now() - prev.time < 30000) return;
+                    challengeVerifications.set(key, {
+                        target, time: Date.now(), used: false,
+                        done: Promise.allSettled(sets),
+                    });
+                }
+            });
+        }, subFrames, ["responseHeaders", "extraHeaders"]);
+    }
 
     // Rete di sicurezza: qualunque altro blocco di Edge sul frame (PDF servito
     // con un Content-Type sbagliato, ecc.). prevue.js toglie il sandbox una
@@ -762,6 +956,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     lastInjectionTime.delete(tabId);
     activeInjections.delete(tabId);
     removePreviewHeaders(tabId);
+    removePreviewCookies(tabId);
     prevueFramesLoaded.then(() => {
         if (prevueContainerFrames.delete(tabId)) savePrevueFrames();
     });

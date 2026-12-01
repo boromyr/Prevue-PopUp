@@ -286,6 +286,8 @@
                     else stored[key] = newValue
                 }
                 this.setOptions(stored)
+                // Dentro l'anteprima (setupFrameTriggers) il wrapper non esiste
+                if (!this.el.sidePreview) return
                 this.applyDisplayOptions()
 
                 // Mai mentre l'anteprima è aperta: lì la larghezza è gestita
@@ -438,14 +440,17 @@
         // momento dell'evento: così le modifiche alle opzioni valgono subito
         // (listenForOptionChanges) senza ri-registrare niente. Prima anche il
         // drag veniva registrato una volta per ogni trigger 'drag' presente.
-        setupTriggers() {
+        // Drag breve di un link + Alt+↑ sul link sotto il mouse. Condiviso fra
+        // pagina ospite (apre l'anteprima) e sito dentro l'anteprima (la fa
+        // passare al nuovo link, vedi setupFrameTriggers).
+        setupLinkTriggers({ onDragStart, onTrigger }) {
             this.listenTo('dragstart', () => {
                 if (!this.hasDragTrigger()) return
                 this.dragStart = new Date().getTime()
                 // Reset per non riusare il delta del drag precedente;
                 // il valore definitivo lo ricalcola 'dragend'.
                 this.dragDelta = 0
-                this.closeAllPreviews()
+                onDragStart?.()
             })
             this.listenTo('drag', () => this.dragDelta = new Date().getTime() - this.dragStart)
             this.listenTo('dragend', e => {
@@ -460,7 +465,7 @@
 
                 if (this.dragDelta >= this.options.triggerOpenDelay &&
                     this.dragDelta <= this.options.triggerReleaseDelay) {
-                    this.searchLinkAndTriggerPopup(e, true)
+                    onTrigger(e)
                 }
             })
 
@@ -474,10 +479,26 @@
                 this.listen([window], 'keydown', (e) => {
                     if (e.key === "ArrowUp" && e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey
                         && this._lastHoverEvent) {
-                        this.searchLinkAndTriggerPopup(this._lastHoverEvent, true);
+                        // Mouse sull'anteprima ma focus nella pagina ospite
+                        // (caso normale finché non si clicca nel sito): il
+                        // keydown arriva qui, non al frame sotto il mouse.
+                        // Lo si inoltra ai frame dell'anteprima (vedi
+                        // setupFrameTriggers), che sanno quale link è sotto.
+                        if (this._lastHoverEvent.target?.closest?.('#prevue--wrapper')) {
+                            this.bg({ action: 'prevueAltUpForward' });
+                            return;
+                        }
+                        onTrigger(this._lastHoverEvent);
                     }
                 }, { capture: true });
             }
+        }
+
+        setupTriggers() {
+            this.setupLinkTriggers({
+                onDragStart: () => this.closeAllPreviews(),
+                onTrigger: e => this.searchLinkAndTriggerPopup(e, true)
+            })
 
             // TRIGGER GOOGLE SEARCH OTTIMIZZATO
             if (window.location.href.includes("google.com/search?") && !window.location.href.includes("udm=")) {
@@ -622,6 +643,33 @@
 
             if (!this.specialKeyPressed(e) && !isDragging) return
 
+            const found = this.findTriggerTarget(e)
+            if (!found) return
+            const { url, type } = found
+
+            if (this.url !== url) {
+                // Si controlla il link NUOVO: prima isExternal() leggeva
+                // this.url, cioè l'anteprima precedente (o null), quindi con
+                // "External" non si apriva mai niente e con "Internal" tutto.
+                if (this.options.targetLinkTypes === 'both'
+                    || (this.options.targetLinkTypes === 'external' && this.isExternal(url))
+                    || (this.options.targetLinkTypes === 'internal' && this.isInternal(url))) {
+
+                    this.url = url
+                    // Registra sempre l'evento scatenante: shouldOpenOnTheRight()
+                    // lo usa per decidere il lato in modalità 'auto'. Prima veniva
+                    // salvato solo per il drag, così i trigger da tastiera/hover
+                    // trovavano this.event undefined e crashavano all'apertura.
+                    this.event = e
+
+                    this.updatePreview(type)
+                }
+            }
+        }
+
+        // Link (o immagine) sotto l'evento, già "sbucciato" dai redirect dei
+        // motori di ricerca e filtrato dalla blacklist. null se non c'è niente.
+        findTriggerTarget(e) {
             let url, type
 
             if (this.targetImages && e.target.tagName === 'IMG') {
@@ -645,29 +693,28 @@
             if (url) url = this.unwrapRedirectUrl(url)
 
             // CONTROLLO BLACKLIST PER URL TARGET
-            if (url && isCompletelyBlocked(url)) {
+            if (!url) return null
+
+            if (isCompletelyBlocked(url)) {
                 console.log('Prevue: Target URL is blacklisted, skipping:', url);
-                return;
+                return null;
             }
 
-            if (url && this.url !== url) {
-                // Si controlla il link NUOVO: prima isExternal() leggeva
-                // this.url, cioè l'anteprima precedente (o null), quindi con
-                // "External" non si apriva mai niente e con "Internal" tutto.
-                if (this.options.targetLinkTypes === 'both'
-                    || (this.options.targetLinkTypes === 'external' && this.isExternal(url))
-                    || (this.options.targetLinkTypes === 'internal' && this.isInternal(url))) {
+            return { url, type }
+        }
 
-                    this.url = url
-                    // Registra sempre l'evento scatenante: shouldOpenOnTheRight()
-                    // lo usa per decidere il lato in modalità 'auto'. Prima veniva
-                    // salvato solo per il drag, così i trigger da tastiera/hover
-                    // trovavano this.event undefined e crashavano all'apertura.
-                    this.event = e
+        // Trigger partito DENTRO l'anteprima (via background, vedi
+        // setupFrameTriggers): l'anteprima già aperta passa al nuovo link,
+        // stesso lato e larghezza, senza chiudersi né toccare la pagina.
+        openFromPreviewFrame(url, type) {
+            if (!this.isOpen() || this.resizing) return
+            if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return
+            if (isCompletelyBlocked(url) || this.url === url) return
 
-                    this.updatePreview(type)
-                }
-            }
+            this.url = url
+            // Lato invariato: shouldOpenOnTheRight() guarda this.event, che
+            // resta quello dell'apertura originale.
+            this.updatePreview(type === 'image' ? 'image' : 'url')
         }
 
         // I motori di ricerca possono puntare a un proprio redirect invece che
@@ -920,18 +967,27 @@
             //     hanno come initiator il sito: per quelle serve la regola di
             //     scheda, attiva solo finché l'anteprima è aperta. Non serve
             //     aspettarla: arriva molto prima di qualsiasi clic.
-            this.bg('setupPreviewHeaders')
-
-            if (skipSandbox) {
-                this.el.sidePreviewIframe.removeAttribute('sandbox')
-                this.withNavigationBlock(() => {
+            // Si attende la risposta: il background installa anche la regola
+            // con i cookie del sito, che deve esserci già alla prima richiesta
+            // (timeout di sicurezza se il service worker non risponde).
+            const url = this.url
+            let started = false
+            const start = () => {
+                if (started || this.url !== url || !this.isOpen()) return
+                started = true
+                if (skipSandbox) {
+                    this.el.sidePreviewIframe.removeAttribute('sandbox')
+                    this.withNavigationBlock(() => {
+                        this.el.sidePreviewIframe.src = this.previewFrameUrl(knownPdf)
+                    })
+                } else {
+                    this.el.sidePreviewIframe.setAttribute('sandbox',
+                        'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads allow-pointer-lock allow-presentation')
                     this.el.sidePreviewIframe.src = this.previewFrameUrl(knownPdf)
-                })
-            } else {
-                this.el.sidePreviewIframe.setAttribute('sandbox',
-                    'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads allow-pointer-lock allow-presentation')
-                this.el.sidePreviewIframe.src = this.previewFrameUrl(knownPdf)
+                }
             }
+            this.bg({ action: 'setupPreviewHeaders', url }, () => { void chrome.runtime.lastError; start() })
+            setTimeout(start, 500)
         }
 
         // Protezione anti frame-busting a livello rete (setupImprobableApology
@@ -1162,8 +1218,33 @@
             const ourOrigin = chrome.runtime.getURL('').replace(/\/$/, '')
             const isInsideExtensionsIframe = location.ancestorOrigins?.[0] === ourOrigin
 
+            // Anche i frame annidati nel sito in anteprima (ancestorOrigins va
+            // dal genitore alla scheda): un trigger lì cambia l'anteprima.
+            if (Array.from(location.ancestorOrigins || []).includes(ourOrigin)) {
+                this.setupFrameTriggers()
+            }
+
             if (isInsideExtensionsIframe) {
-                this.bg({ action: 'reportingIframeUrl', url: location.href })
+                // Next.js: dopo un challenge (es. BunkerWeb /pw-verify) il sito
+                // può rimandare al JSON di _next/data invece che alla pagina:
+                // /_next/data/<build>/<path>.json → /<path>
+                const nextData = location.pathname.match(/^\/_next\/data\/[^/]+\/(.+?)\.json$/)
+                if (nextData) {
+                    const page = nextData[1] === 'index' ? '' : nextData[1]
+                    location.replace(location.origin + '/' + page + location.search + location.hash)
+                    return
+                }
+                // Pagine di challenge anti-bot: non sono il link reale,
+                // non sovrascrivere url/titolo dell'anteprima.
+                const isChallenge = /^\/(pw-verify|challenge|captcha|antibot)\b/i.test(location.pathname)
+                if (!isChallenge) this.bg({ action: 'reportingIframeUrl', url: location.href })
+                else {
+                    // Verifica già superata ma cookie arrivati in ritardo:
+                    // il background indica dove tornare (vedi background.js).
+                    chrome.runtime.sendMessage({ action: 'prevueChallengePage' })
+                        .then((res) => { if (res?.reload) location.replace(res.reload) })
+                        .catch(() => { })
+                }
 
                 this.maybeShowFramingErrorFallback()
                 this.passthroughEscapeKeyPressEvent()
@@ -1179,6 +1260,57 @@
                     }
                 }, { passive: true })
             }
+        }
+
+        // TRIGGER DENTRO L'ANTEPRIMA: drag breve / Alt+↑ su un link del sito
+        // in anteprima. Il link va alla pagina ospite (background →
+        // openFromPreviewFrame), che ricarica l'anteprima con la sua logica
+        // (sandbox, PDF, header, titolo). Prima qui non c'era nessun trigger e
+        // il drag finiva con il drop predefinito del browser, che apriva il
+        // link al posto della pagina.
+        setupFrameTriggers() {
+            this.retrieveOptions(options => {
+                this.setOptions(options)
+                this.listenForOptionChanges()
+
+                const isEditable = el => !!el?.closest?.('input, textarea, [contenteditable=""], [contenteditable="true"]')
+                let linkDrag = false
+
+                const onTrigger = e => {
+                    linkDrag = false
+                    const found = this.findTriggerTarget(e)
+                    if (!found) return
+                    this.bg({ action: 'prevueOpenFromFrame', url: found.url, type: found.type })
+                }
+                this.setupLinkTriggers({ onDragStart: () => { linkDrag = true }, onTrigger })
+
+                // Alt+↑ premuto con il focus nella pagina ospite (inoltrato dal
+                // background a tutti i frame): risponde solo il frame che ha
+                // ancora il mouse sopra. Uscendo dal documento (relatedTarget
+                // null) l'hover si azzera, così i frame lasciati non scattano.
+                this.listen([document], 'mouseout', e => {
+                    if (!e.relatedTarget) this._lastHoverEvent = null
+                }, { passive: true, capture: true })
+                const altUpListener = req => {
+                    if (req?.action === 'prevueAltUpForward' && this._lastHoverEvent) {
+                        onTrigger(this._lastHoverEvent)
+                    }
+                }
+                chrome.runtime.onMessage.addListener(altUpListener)
+                prevueAbort.signal.addEventListener('abort', () => {
+                    try { chrome.runtime.onMessage.removeListener(altUpListener) } catch (e) { }
+                })
+
+                // Niente drop predefinito (= navigazione al link) durante un
+                // drag avviato qui, salvo sui campi di testo.
+                const swallowDrop = e => {
+                    if (!linkDrag || !this.hasDragTrigger() || isEditable(e.target)) return
+                    e.preventDefault()
+                }
+                this.listenTo('dragover', swallowDrop, { capture: true })
+                this.listenTo('drop', swallowDrop, { capture: true })
+                this.listenTo('dragend', () => { linkDrag = false }, { capture: true })
+            })
         }
 
         // FALLBACK ANTI-EMBEDDING: alcuni siti (es. AliExpress con il token
@@ -1284,6 +1416,10 @@
 
                 else if (req.action === 'pressedEscape') {
                     this.close()
+                }
+
+                else if (req.action === 'prevueOpenFromFrame') {
+                    this.openFromPreviewFrame(req.url, req.type)
                 }
 
                 else if (req.action === 'prevueUnsandbox') {

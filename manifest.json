@@ -71,7 +71,8 @@
     "scripting",
     "tabs",
     "history",
-    "contentSettings"
+    "contentSettings",
+    "cookies"
   ],
   "declarative_net_request": {
     "rule_resources": [
