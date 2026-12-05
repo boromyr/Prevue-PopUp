@@ -27,6 +27,7 @@
         "prevue.css"
       ],
       "js": [
+        "blocklist.js",
         "prevue.js"
       ],
       "all_frames": true,
@@ -95,10 +96,7 @@
     {
       "resources": [
         "options.html",
-        "prevue.html",
-        "icons/*.png",
-        "assets/*.css",
-        "assets/*.js"
+        "prevue.html"
       ],
       "matches": [
         "http://*/*",

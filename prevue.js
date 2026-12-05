@@ -1,128 +1,6 @@
 (() => {
-    // CONTROLLO BLACKLIST IMMEDIATO - TERMINAZIONE PRECOCE
-    const COMPLETELY_BLOCKED_SITES = [
-        // Lista identica al background script
-        "webench.ti.com",
-        "github1s.com",
-        // "lcsc.com",
-        "claude.ai",
-        "tonestack.yuriturov.com",
-        "altium.com",
-        "kicad.org",
-        "github.dev",
-        "codepen.io",
-        "codesandbox.io",
-        "localhost",
-        "127.0.0.1",
-        "0.0.0.0",
-        "::1",
-        "192.168.",
-        "10.0.",
-        "172.16.",
-        "chrome://",
-        "chrome-extension://",
-        "moz-extension://",
-        "opera://",
-        "edge://",
-        "about:",
-        "data:",
-        "javascript:",
-        "file://",
-        "chrome.google.com",
-        "addons.mozilla.org",
-        "microsoftedge.microsoft.com",
-        "opera.com/addons",
-        "bank.",
-        "secure.",
-        "pay.",
-        "payment.",
-        "checkout.",
-        "paypal.com",
-        "stripe.com",
-        "netflix.com",
-        "hulu.com",
-        "disney.com",
-        "primevideo.com",
-        "amazon.com/gp/video",
-        "twitch.tv",
-        "vimeo.com",
-        "tiktok.com",
-        "maps.google.com",
-        "earth.google.com",
-        "colab.research.google.com",
-        "figma.com",
-        "canva.com",
-        "miro.com",
-        "sketch.com",
-        "invisionapp.com",
-        "mail.google.com",
-        "outlook.live.com",
-        "outlook.office.com",
-        "docs.google.com",
-        "sheets.google.com",
-        "slides.google.com",
-        "office.com",
-        "web.whatsapp.com",
-        "discord.com",
-        "slack.com",
-        "teams.microsoft.com",
-        "zoom.us",
-        "meet.google.com",
-        "steam.com",
-        "roblox.com",
-        "minecraft.net",
-        "tradingview.com",
-        "binance.com",
-        "coinbase.com",
-        "kraken.com",
-        "replit.com",
-        "stackblitz.com",
-        "gitpod.io",
-        "vs.dev"
-    ];
-
-    // FUNZIONE DI CONTROLLO BLACKLIST (stessa logica del background script)
-    function isCompletelyBlocked(url) {
-        if (!url || typeof url !== "string") return true;
-
-        const lowercaseUrl = url.toLowerCase();
-
-        let hostname;
-        try {
-            hostname = new URL(lowercaseUrl).hostname;
-        } catch (e) {
-            return true; // URL non parsabile: blocca per sicurezza
-        }
-
-        return COMPLETELY_BLOCKED_SITES.some((site) => {
-            // Pattern di protocollo ("chrome://", "about:"): confronto sul prefisso
-            if (site.includes("://") || site.endsWith(":")) {
-                return lowercaseUrl.startsWith(site);
-            }
-            // Pattern con percorso ("amazon.com/gp/video"): confronto sull'URL intero
-            if (site.includes("/")) {
-                return lowercaseUrl.includes(site);
-            }
-            // Pattern dominio/IP: confronto sul SOLO hostname. Prima si cercava
-            // nell'intero URL e pattern come "10.0." bloccavano per errore pagine
-            // con numeri di versione nel percorso (es. .../releases/tag/v10.0.1).
-            return hostMatchesSite(hostname, site);
-        });
-    }
-
-    // Confronto con confine di etichetta, non sottostringa: con includes()
-    // "bank." bloccava worldbank.org, "secure." insecure.org, "zoom.us"
-    // kazoom.us, ecc.
-    //   - "bank." / "192.168." (finiscono col punto): prefisso dell'host o di
-    //     una sua etichetta → bank.x.it, online.bank.x.it, 192.168.1.6
-    //   - "vimeo.com": il dominio stesso o un suo sottodominio
-    function hostMatchesSite(hostname, site) {
-        const host = hostname.replace(/^\[|\]$/g, ''); // IPv6: "[::1]" → "::1"
-        if (site.endsWith('.')) {
-            return host.startsWith(site) || host.includes('.' + site);
-        }
-        return host === site || host.endsWith('.' + site);
-    }
+    // Blacklist condivisa con background.js: vedi blocklist.js
+    const { isCompletelyBlocked } = globalThis.prevueBlocklist
 
     // CONTROLLO IMMEDIATO - TERMINAZIONE PRECOCE
     if (location.href === 'about:blank' || isCompletelyBlocked(location.href)) {
@@ -497,7 +375,7 @@
         setupTriggers() {
             this.setupLinkTriggers({
                 onDragStart: () => this.closeAllPreviews(),
-                onTrigger: e => this.searchLinkAndTriggerPopup(e, true)
+                onTrigger: e => this.searchLinkAndTriggerPopup(e)
             })
 
             // TRIGGER GOOGLE SEARCH OTTIMIZZATO
@@ -516,7 +394,7 @@
                             targetElement.classList.contains("MBeuO") ||
                             targetElement.classList.contains("immersive-translate-target-inner")
                         ) {
-                            this.searchLinkAndTriggerPopup(e, true);
+                            this.searchLinkAndTriggerPopup(e);
                         }
                     }, 1000); // Ridotto il delay da 1300ms a 1000ms
                 });
@@ -638,10 +516,8 @@
             this.el.sidePreview.classList.toggle('prevue--minimized')
         }
 
-        searchLinkAndTriggerPopup(e, isDragging = false) {
+        searchLinkAndTriggerPopup(e) {
             if (this.resizing) return
-
-            if (!this.specialKeyPressed(e) && !isDragging) return
 
             const found = this.findTriggerTarget(e)
             if (!found) return
@@ -1071,13 +947,6 @@
                 .replace(/^(!?)([^/]+)/, '$1<strong>$2</strong>') + append + '</div>'
         }
 
-        specialKeyPressed(e) {
-            return (this.options.altTrigger && e.altKey)
-                || (this.options.metaTrigger && e.metaKey)
-                || (this.options.ctrlTrigger && e.ctrlKey)
-                || (this.options.shiftTrigger && e.shiftKey)
-        }
-
         updatePreview(type) {
             this.bg({ action: 'rememberUrl', url: this.url })
 
@@ -1415,7 +1284,7 @@
                 }
 
                 else if (req.action === 'pressedEscape') {
-                    this.close()
+                    this.options?.escCloseTrigger && this.close()
                 }
 
                 else if (req.action === 'prevueOpenFromFrame') {

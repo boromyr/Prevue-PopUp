@@ -12,10 +12,9 @@ let options = {
     widthUnit: '%',
     triggerOpenDelay: 50,
     triggerReleaseDelay: 400,
-    triggers: [
-        { key: '', action: 'drag' },
-        { key: 'alt', action: 'mouseover' },
-    ],
+    // Solo il drag è implementato in prevue.js (hasDragTrigger); il formato
+    // a lista resta per compatibilità con lo storage esistente.
+    triggers: [{ key: '', action: 'drag' }],
 }
 
 // Restore the current settings or apply the defaults.
@@ -33,12 +32,10 @@ chrome.storage.sync.get(null).then(res => {
     document.addEventListener('change', e => {
         const el = e.target
 
-        if (el.tagName === 'SELECT') {
-            if (el.name.startsWith('triggers[')) {
-                options.triggers[el.dataset.index][el.dataset.prop] = el.value
-            } else {
-                options[el.name] = el.value
-            }
+        if (el.id === 'dragTrigger') {
+            options.triggers = el.checked ? [{ key: '', action: 'drag' }] : []
+        } else if (el.tagName === 'SELECT') {
+            options[el.name] = el.value
         } else if (el.tagName === 'INPUT' && el.name) {
             // Gli input numerici/testuali non emettono 'click' quando si
             // digita: senza questo ramo un valore scritto a mano (es. width)
@@ -90,64 +87,6 @@ function updateInputValues () {
         }
     })
 
-    updateTriggersSection()
+    document.querySelector('#dragTrigger').checked =
+        Object.values(options.triggers || {}).some(t => t?.action === 'drag')
 }
-
-function updateTriggersSection () {
-    const section = document.querySelector('#triggers')
-    let markup = '', i = 0
-
-    for (let trigger of options.triggers) {
-        markup += `
-            <div class="f" style="margin-bottom: 1rem;">
-                <div style="padding: 0">
-                    <select name="triggers[][key]" data-index="${i}" data-prop="key" data-value="${trigger.key}" style="width: 100%">
-                        <option value="">none</option>
-                        <option value="alt">ALT</option>
-                        <option value="meta">CMD / WIN</option>
-                        <option value="ctrl">CTRL</option>
-                        <option value="shift">SHIFT</option>
-                    </select>
-                </div>
-                <div style="padding: 0; margin: .5rem; width: 20px; flex-grow: 0; text-align: center;">
-                    <strong>&amp;</strong>
-                </div>
-                <div style="padding: 0">
-                    <select name="triggers[][action]" data-index="${i}" data-prop="action" data-value="${trigger.action}" style="width: 100%">
-                        <option value="">Choose</option>
-                        <option value="click">Left Click</option>
-                        <option value="mouseover">Cursor Over / Hover</option>
-                        <option value="drag">Drag</option>
-                    </select>
-                </div>
-                <div style="padding: 0; margin: 0 0 0 1rem; width: 40px; flex-grow: 0; text-align: center;">
-                    <button type="button" class="danger delete-trigger" data-trigger="${i}" style="height: 100%">&times;</button>
-                </div>
-            </div>
-        `
-
-        i++
-    }
-
-    section.innerHTML = markup
-
-    section.querySelectorAll('select').forEach(select => {
-        select.value = select.dataset.value + ''
-    })
-}
-
-document.querySelector('#add-trigger').addEventListener('click', () => {
-    options.triggers.push({ key: '', action: '' })
-
-    updateTriggersSection()
-})
-
-document.addEventListener('click', e => {
-    if (e.target.classList.contains('delete-trigger')) {
-        options.triggers.splice(+e.target.dataset.trigger, 1)
-
-        updateTriggersSection()
-
-        chrome.storage.sync.set(options)
-    }
-})

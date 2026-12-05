@@ -2,109 +2,9 @@
 chrome.manifest = chrome.runtime.getManifest();
 console.log(`Loaded Prevue v${chrome.manifest.version} at ${new Date()}`);
 
-// BLACKLIST COMPLETA - Disabilitazione totale dell'estensione
-const COMPLETELY_BLOCKED_SITES = [
-    // Siti TI e sviluppo che causano problemi di prestazioni
-    "webench.ti.com",
-    "github1s.com",
-    // "lcsc.com",
-    "claude.ai",
-    "tonestack.yuriturov.com",
-    "altium.com",
-    "kicad.org",
-    "github.dev",
-    "codepen.io",
-    "codesandbox.io",
+import "./blocklist.js";
+const { isCompletelyBlocked } = globalThis.prevueBlocklist;
 
-    // Ambienti di sviluppo locali
-    "localhost",
-    "127.0.0.1",
-    "0.0.0.0",
-    "::1",
-    "192.168.",
-    "10.0.",
-    "172.16.",
-
-    // Pagine browser interne
-    "chrome://",
-    "chrome-extension://",
-    "moz-extension://",
-    "opera://",
-    "edge://",
-    "about:",
-    "data:",
-    "javascript:",
-    "file://",
-
-    // Store e marketplace
-    "chrome.google.com",
-    "addons.mozilla.org",
-    "microsoftedge.microsoft.com",
-    "opera.com/addons",
-
-    // Siti finanziari e sicurezza
-    "bank.",
-    "secure.",
-    "pay.",
-    "payment.",
-    "checkout.",
-    "paypal.com",
-    "stripe.com",
-
-    // Piattaforme video/streaming pesanti
-    "netflix.com",
-    "hulu.com",
-    "disney.com",
-    "primevideo.com",
-    "amazon.com/gp/video",
-    "twitch.tv",
-    "vimeo.com",
-    "tiktok.com",
-
-    // Applicazioni CAD e design pesanti
-    "maps.google.com",
-    "earth.google.com",
-    "colab.research.google.com",
-    "figma.com",
-    "canva.com",
-    "miro.com",
-    "sketch.com",
-    "invisionapp.com",
-
-    // Webmail e suite office
-    "mail.google.com",
-    "outlook.live.com",
-    "outlook.office.com",
-    "docs.google.com",
-    "sheets.google.com",
-    "slides.google.com",
-    "office.com",
-
-    // Social media pesanti
-    "web.whatsapp.com",
-    "discord.com",
-    "slack.com",
-    "teams.microsoft.com",
-    "zoom.us",
-    "meet.google.com",
-
-    // Gaming e piattaforme interactive
-    "steam.com",
-    "roblox.com",
-    "minecraft.net",
-
-    // Siti di trading e finanza
-    "tradingview.com",
-    "binance.com",
-    "coinbase.com",
-    "kraken.com",
-
-    // IDE online e coding platforms
-    "replit.com",
-    "stackblitz.com",
-    "gitpod.io",
-    "vs.dev"
-];
 
 // SITI CHE RICHIEDONO COOKIE DI TERZE PARTI DENTRO L'IFRAME DI ANTEPRIMA
 // AliExpress usa un token anti-bot MTOP (_m_h5_tk) che vive in un cookie.
@@ -342,49 +242,6 @@ let isReinjectingEverywhere = false;
 const activeInjections = new Set();
 const MAX_CONCURRENT_INJECTIONS = 3; // Ridotto per prestazioni
 
-// FUNZIONE PRINCIPALE: Controllo blacklist completa
-function isCompletelyBlocked(url) {
-    if (!url || typeof url !== "string") return true;
-
-    const lowercaseUrl = url.toLowerCase();
-
-    let hostname;
-    try {
-        hostname = new URL(lowercaseUrl).hostname;
-    } catch (e) {
-        return true; // URL non parsabile: blocca per sicurezza
-    }
-
-    return COMPLETELY_BLOCKED_SITES.some((site) => {
-        // Pattern di protocollo ("chrome://", "about:"): confronto sul prefisso
-        if (site.includes("://") || site.endsWith(":")) {
-            return lowercaseUrl.startsWith(site);
-        }
-        // Pattern con percorso ("amazon.com/gp/video"): confronto sull'URL intero
-        if (site.includes("/")) {
-            return lowercaseUrl.includes(site);
-        }
-        // Pattern dominio/IP: confronto sul SOLO hostname. Prima si cercava
-        // nell'intero URL e pattern come "10.0." bloccavano per errore pagine
-        // con numeri di versione nel percorso (es. .../releases/tag/v10.0.1).
-        return hostMatchesSite(hostname, site);
-    });
-}
-
-// Confronto con confine di etichetta, non sottostringa: con includes()
-// "bank." bloccava worldbank.org, "secure." insecure.org, "zoom.us"
-// kazoom.us, ecc. Stessa funzione in prevue.js.
-//   - "bank." / "192.168." (finiscono col punto): prefisso dell'host o di
-//     una sua etichetta → bank.x.it, online.bank.x.it, 192.168.1.6
-//   - "vimeo.com": il dominio stesso o un suo sottodominio
-function hostMatchesSite(hostname, site) {
-    const host = hostname.replace(/^\[|\]$/g, ""); // IPv6: "[::1]" → "::1"
-    if (site.endsWith(".")) {
-        return host.startsWith(site) || host.includes("." + site);
-    }
-    return host === site || host.endsWith("." + site);
-}
-
 // Injection ottimizzata con controllo blacklist
 async function injectPrevue(tabId, includingCss = false) {
     const lastTime = lastInjectionTime.get(tabId);
@@ -556,9 +413,9 @@ chrome.runtime.onMessage.addListener((req, sender, respond) => {
             respond({ success: true });
             return true;
         }
-        // +1 per garantire id >= 1 (DNR rifiuta l'id 0, possibile se
-        // tabId % 100000 === 0 e il random è 0)
-        const ruleId = (tabId % 100000) * 100 + Math.floor(Math.random() * 100) + 1;
+        // +2: DNR rifiuta l'id 0 e l'id 1 è PREVIEW_FRAME_RULE_ID (con +1,
+        // tabId % 100000 === 0 e random 0 davano 1). Fascia 2..10000001.
+        const ruleId = (tabId % 100000) * 100 + Math.floor(Math.random() * 100) + 2;
         // Registrata PRIMA della chiamata async: protegge dalla race con
         // cleanupStaleRules all'avvio del service worker.
         sessionRulesAddedThisLifetime.add(ruleId);
@@ -579,6 +436,9 @@ chrome.runtime.onMessage.addListener((req, sender, respond) => {
         } catch (e) { }
         queueRuleUpdate(() => chrome.declarativeNetRequest
             .updateSessionRules({
+                // ID casuale: se collide con una regola ancora viva la
+                // sostituisce invece di far fallire l'add in silenzio.
+                removeRuleIds: [ruleId],
                 addRules: [{
                     id: ruleId,
                     priority: 1,
@@ -642,7 +502,7 @@ chrome.runtime.onMessage.addListener((req, sender, respond) => {
         /^(https?|file|[a-z]+-extension):/i.test(req.url)
     ) {
         if (tabId && !isCompletelyBlocked(req.url)) {
-            chrome.tabs.sendMessage(tabId, req).catch((err) => {
+            chrome.tabs.sendMessage(tabId, req, { frameId: 0 }).catch((err) => {
                 console.log("Failed to send iframe URL message:", err.message);
             });
         }
@@ -669,7 +529,7 @@ chrome.runtime.onMessage.addListener((req, sender, respond) => {
     } else if (req.action === "pressedEscape") {
         if (tabId) {
             chrome.tabs
-                .sendMessage(tabId, { action: "pressedEscape" })
+                .sendMessage(tabId, { action: "pressedEscape" }, { frameId: 0 })
                 .catch((err) => {
                     console.log("Failed to send escape message:", err.message);
                 });
@@ -807,7 +667,15 @@ async function syncPreviewCookies(tabId, url) {
                 type: "modifyHeaders",
                 requestHeaders: [{ header: "cookie", operation: "set", value: header }],
             },
-            condition: { tabIds: [tabId], requestDomains: [u.hostname], resourceTypes: PREVIEW_COOKIE_TYPES },
+            // initiatorDomains: solo il sito stesso e prevue.html (primo
+            // caricamento). Senza, la pagina ospite poteva mandare richieste
+            // al sito con i suoi cookie (CSRF, lettura con ACAO:*).
+            condition: {
+                tabIds: [tabId],
+                requestDomains: [u.hostname],
+                initiatorDomains: [u.hostname, chrome.runtime.id],
+                resourceTypes: PREVIEW_COOKIE_TYPES,
+            },
         }] : [],
     }));
 }
